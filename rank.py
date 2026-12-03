@@ -149,14 +149,52 @@ if __name__ == "__main__":
     main()
 
 
-#pkl输出类似于{
-#     "PH-KRD-001": {
-#         "emb": tensor([[0.12, -0.05, ...], ...]), # 400x1280 的矩阵
-#         "mask": tensor([1, 1, 1, ..., 0, 0])      # 400 维的向量
-#     },
-#     "PH-KRD-002": {
-#         "emb": tensor([...]),
-#         "mask": tensor([...])
-#     },
-#     ...
-# }
+(enzymes) caoying@len-06:~/softwares/酶R2/enzyme_交接20260609/微调/测试$ python /data/caoying/softwares/酶R2/enzyme_交接20260609/enzyme_train/feature/exc_esm.py
+Some weights of EsmModel were not initialized from the model checkpoint at /data/caoying/softwares/esm2_t33_650M_UR50D and are newly initialized: ['esm.pooler.dense.bias', 'esm.pooler.dense.weight']
+You should probably TRAIN this model on a down-stream task to be able to use it for predictions and inference.
+
+🔹 Extracting ESM embeddings (afterwards padding to fixed length)...
+  0%|                                                                                                                                              | 0/96 [00:00<?, ?it/s]
+Traceback (most recent call last):
+  File "/data/caoying/miniconda3/envs/enzymes/lib/python3.11/site-packages/transformers/tokenization_utils_base.py", line 748, in convert_to_tensors
+    tensor = as_tensor(value)
+             ^^^^^^^^^^^^^^^^
+  File "/data/caoying/miniconda3/envs/enzymes/lib/python3.11/site-packages/transformers/tokenization_utils_base.py", line 720, in as_tensor
+    return torch.tensor(value)
+           ^^^^^^^^^^^^^^^^^^^
+ValueError: expected sequence of length 528 at dim 1 (got 355)
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/data/caoying/softwares/酶R2/enzyme_交接20260609/enzyme_train/feature/exc_esm.py", line 149, in <module>
+    main()
+  File "/data/caoying/softwares/酶R2/enzyme_交接20260609/enzyme_train/feature/exc_esm.py", line 110, in main
+    emb_batch, mask_batch = esm_extractor.extract(sequences)
+                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/caoying/miniconda3/envs/enzymes/lib/python3.11/site-packages/torch/utils/_contextlib.py", line 115, in decorate_context
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/data/caoying/softwares/酶R2/enzyme_交接20260609/enzyme_train/feature/exc_esm.py", line 41, in extract
+    tokens = self.tokenizer(
+             ^^^^^^^^^^^^^^^
+  File "/data/caoying/miniconda3/envs/enzymes/lib/python3.11/site-packages/transformers/tokenization_utils_base.py", line 2798, in __call__
+    encodings = self._call_one(text=text, text_pair=text_pair, **all_kwargs)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/caoying/miniconda3/envs/enzymes/lib/python3.11/site-packages/transformers/tokenization_utils_base.py", line 2884, in _call_one
+    return self.batch_encode_plus(
+           ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/caoying/miniconda3/envs/enzymes/lib/python3.11/site-packages/transformers/tokenization_utils_base.py", line 3075, in batch_encode_plus
+    return self._batch_encode_plus(
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/caoying/miniconda3/envs/enzymes/lib/python3.11/site-packages/transformers/tokenization_utils.py", line 807, in _batch_encode_plus
+    batch_outputs = self._batch_prepare_for_model(
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/caoying/miniconda3/envs/enzymes/lib/python3.11/site-packages/transformers/tokenization_utils.py", line 887, in _batch_prepare_for_model
+    batch_outputs = BatchEncoding(batch_outputs, tensor_type=return_tensors)
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/caoying/miniconda3/envs/enzymes/lib/python3.11/site-packages/transformers/tokenization_utils_base.py", line 223, in __init__
+    self.convert_to_tensors(tensor_type=tensor_type, prepend_batch_axis=prepend_batch_axis)
+  File "/data/caoying/miniconda3/envs/enzymes/lib/python3.11/site-packages/transformers/tokenization_utils_base.py", line 764, in convert_to_tensors
+    raise ValueError(
+ValueError: Unable to create tensor, you should probably activate truncation and/or padding with 'padding=True' 'truncation=True' to have batched tensors with the same length. Perhaps your features (`input_ids` in this case) have excessive nesting (inputs type `list` where type `int` is expected).
