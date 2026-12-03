@@ -1,182 +1,162 @@
-
-# -*- coding: utf-8 -*-
+#特征提取，利用ESM2的权重模型对新数据进行预测，但输出是Embedding（嵌入向量）作为特征
+#将蛋白质的氨基酸序列（文本）转化为高维的数值向量（Embedding）
+#通过 ESM-2 语言模型，将 2000 条蛋白质序列批量转化为统一长度（400）的高维特征矩阵，并保存为二进制文件，供后续机器学习模型训练使用。
+#做的保留了 每个氨基酸的特征，并固定填充到了 400x1280(一个矩阵)。维度 ：[400,1280]     
+#读取 CSV 后，真正送进 ESM-2 提取蛋白质特征的是 sequence 这一列。同时，Name 列也必须存在，因为它被用来给每条特征命名
 import os
-import json
-import numpy as np
-import pandas as pd
 import torch
+import pickle
+import pandas as pd
 from tqdm import tqdm
 from transformers import AutoTokenizer, AutoModel
 
-MODEL_PATH = "/data/caoying/softwares/esm2_t33_650M_UR50D"
-CSV_PATH = "/data/caoying/softwares/酶R2/enzyme_交接20260609/微调/测试/data/10k_PDM006.csv"
 
-OUT_DIR = "/data/caoying/softwares/酶R2/enzyme_交接20260609/微调/测试/data"
-PREFIX = "10k_PDM006"
+class FeatureExtractorESM2(torch.nn.Module):
+    def __init__(
+        self,
+        model_path="/data/caoying/softwares/esm2_t33_650M_UR50D",    #修改相应文件夹路径
+        device="cuda"
+    ):
+        super().__init__()
+        self.device = device
 
-MAX_LEN = 400
-EMB_DIM = 1280
-BATCH_SIZE = 8
+        self.tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True) #分词器。如果设置 local_files_only=True：你必须手动从网上下载模型文件夹，重命名为 esm2_t33_650M_UR50D，并放在脚本所在的目录下。将 local_files_only 设置为 False。它会自动下载到默认缓存目录
+        self.model = AutoModel.from_pretrained(model_path, local_files_only=True)
 
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+        self.model.to(device)
+        self.model.eval()                  #冻结参数。仅用于推理（提取特征）
+        for p in self.model.parameters():
+            p.requires_grad = False
+
+    @torch.no_grad()
+    def extract(self, seqs):
+        """
+        不 padding，不 max_length
+        返回 emb 和 mask（未 padding）
+        """
+        """
+        不 padding，不 max_length
+        返回 emb 和 mask（未 padding）
+        """
+        tokens = self.tokenizer(
+            seqs,
+            padding=False,
+            truncation=False,
+            return_tensors="pt")
+        #将氨基酸字母（如 A, R, N...）转换为模型能理解的数字 ID
+        # tokens = self.tokenizer(       
+        #     seqs,
+        #     #padding=False,  #batch=1
+        #     #padding=True,#同一个批次序列填充到相同长度
+        #     #truncation=False,
+        #     padding=True,
+        #     truncation=True,
+        #     return_tensors="pt"
+        #)
+
+        tokens = {k: v.to(self.device) for k, v in tokens.items()}
+        outputs = self.model(**tokens)   #把数字化的序列（你的数据）输入模型时，数据会经过模型内部的 33 层 Transformer
+
+        emb = outputs.last_hidden_state  # (B, L, d)       数据流过所有层后，在最后一层输出。这个输出就是Embedding（嵌入向量）
+        emb = emb[:, 1:-1, :]            # 标记去掉 BOS、EOS → (B, L-2, d)。蛋白质模型通常会在序列前后加上 BOS (开始) 和 EOS (结束)。 
+        # 真实长度 mask
+        mask = torch.ones(emb.shape[:2], dtype=torch.long)  # (B, L-2), 生成一个与序列等长的全 1 向量，表示这些位置都是真实的氨基酸。
+
+        return emb.cpu(), mask.cpu()
+
+
+def pad_to_max_len(emb, mask, max_len):
+    """
+    emb: (L, d)
+    mask: (L)
+    返回: padded_emb (max_len, d), padded_mask (max_len)
+    """
+    #该函数将不同长度的蛋白质 Embedding 统一处理为 max_len（截断/填充）。同步更新 Mask：对应的 Mask 也会补 0
+    L, d = emb.shape
+    if L >= max_len:
+        return emb[:max_len], mask[:max_len]
+
+    pad_len = max_len - L
+
+    pad_emb = torch.zeros(pad_len, d)
+    pad_mask = torch.zeros(pad_len, dtype=torch.long)
+
+    padded_emb = torch.cat([emb, pad_emb], dim=0)       # (max_len, d)
+    padded_mask = torch.cat([mask, pad_mask], dim=0)    # (max_len)
+
+    return padded_emb, padded_mask
 
 
 def main():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    # df = pd.read_csv("data/out/2000.csv")
+    # df = pd.read_csv("/data/caoying/酶/enzyme_交接20260609/enzyme_train/data/酶筛/merged_KRD_S2_KRD_M_add.csv")
+    df = pd.read_csv("/data/caoying/softwares/酶R2/enzyme_交接20260609/微调/测试/data/10k_PDM006.csv")
+    
+    esm_extractor = FeatureExtractorESM2(device=device)   #输出是tensor，形状是 (L, d)，其中 L 是序列长度，d 是嵌入维度（1280）
 
-    os.makedirs(OUT_DIR, exist_ok=True)
+    esm_outputs = {}
 
-    df = pd.read_csv(CSV_PATH)
+    batch_size = 100
+    max_len = 400   # 最终 embedding 长度
 
-    assert "Name" in df.columns
-    assert "sequence" in df.columns
+    print("\n🔹 Extracting ESM embeddings (afterwards padding to fixed length)...")
 
-    df = df.dropna(subset=["Name", "sequence"]).reset_index(drop=True)
+    for i in tqdm(range(0, len(df), batch_size)):
+        batch = df.iloc[i:i + batch_size]
+        names = batch["Name"].tolist()      # 使用 name 列作为字典 key，存储对应的 emb（特征向量）和 mask。
+        sequences = batch["sequence"].tolist()
 
-    names = df["Name"].astype(str).tolist()
-    seqs = (
-        df["sequence"].astype(str)
-        .str.replace(r"\s+", "", regex=True)
-        .str.upper()
-        .tolist()
-    )
+        emb_batch, mask_batch = esm_extractor.extract(sequences)
 
-    if len(set(names)) != len(names):
-        raise ValueError(
-            "Name存在重复！请先确认每条序列是否有唯一ID，避免特征覆盖。"
-        )
+        for j, name in enumerate(names):
+            emb = emb_batch[j]   # (L, d)
+            mask = mask_batch[j] # (L)
+            #print("emb_shape:", emb.shape)
+            #print("mask_shape:", mask.shape)
+            #print(mask)
 
-    print("样本数量:", len(seqs))
-    print("设备:", DEVICE)
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        MODEL_PATH, local_files_only=True
-    )
-
-    model = AutoModel.from_pretrained(
-        MODEL_PATH, local_files_only=True
-    ).to(DEVICE)
-
-    model.eval()
-
-    emb_path = os.path.join(
-        OUT_DIR, PREFIX + "_emb.npy"
-    )
-
-    mask_path = os.path.join(
-        OUT_DIR, PREFIX + "_mask.npy"
-    )
-
-    names_path = os.path.join(
-        OUT_DIR, PREFIX + "_names.json"
-    )
-
-    N = len(seqs)
-
-    # float16: 每个Embedding元素占2字节
-    emb_arr = np.lib.format.open_memmap(
-        emb_path,
-        mode="w+",
-        dtype=np.float16,
-        shape=(N, MAX_LEN, EMB_DIM)
-    )
-
-    # Mask只需要0和1
-    mask_arr = np.lib.format.open_memmap(
-        mask_path,
-        mode="w+",
-        dtype=np.uint8,
-        shape=(N, MAX_LEN)
-    )
-
-    with torch.inference_mode():
-
-        for start in tqdm(range(0, N, BATCH_SIZE)):
-
-            end = min(start + BATCH_SIZE, N)
-
-            batch_seqs = seqs[start:end]
-
-            tokens = tokenizer(
-                batch_seqs,
-                padding=True,
-                truncation=True,
-                max_length=MAX_LEN + 2,
-                return_tensors="pt"
-            )
-
-            attention_mask = tokens["attention_mask"]
-
-            tokens = {
-                k: v.to(DEVICE)
-                for k, v in tokens.items()
+            padded_emb, padded_mask = pad_to_max_len(emb, mask, max_len)
+            #print("padded_emb_shape:", padded_emb.shape)
+            #print("padded_mask_shape:", padded_mask.shape)
+            #print(padded_mask)
+    
+            esm_outputs[str(name)] = {           # key 用 name，value是高维特征（Embedding）和掩码（Mask ）。 嵌套字典
+                "emb": padded_emb,
+                "mask": padded_mask
             }
 
-            outputs = model(**tokens)
+    #save_path = "esm_feats_emb_mask.pkl"
+    save_path = "/data/caoying/softwares/酶R2/enzyme_交接20260609/微调/测试/data/10k_PDM006.pkl"
+    # save_path = "ESM_KRD_M_45%.pkl"
+    with open(save_path, "wb") as f:
+        pickle.dump(esm_outputs, f)
 
-            hidden = outputs.last_hidden_state
+    print("\n========== Pkl维度检查 ==========")
+    for name, data in list(esm_outputs.items())[:10]:
+        print(
+            f"{name}: "
+            f"emb={tuple(data['emb'].shape)}, "
+            f"mask={tuple(data['mask'].shape)}"
+        )
+    print("================================")
 
-            for j in range(end - start):
-
-                # attention_mask包括BOS和EOS
-                true_len = int(
-                    attention_mask[j].sum().item()
-                ) - 2
-
-                true_len = max(
-                    0, min(true_len, MAX_LEN)
-                )
-
-                # 只保留真实氨基酸位置
-                emb = hidden[
-                    j, 1:1 + true_len, :
-                ]
-
-                emb = emb.to(
-                    device="cpu",
-                    dtype=torch.float16
-                ).numpy()
-
-                row = start + j
-
-                # 文件中未写入的位置初始为0
-                emb_arr[row, :true_len, :] = emb
-                mask_arr[row, :true_len] = 1
-
-            del outputs, hidden, tokens
-
-            if DEVICE == "cuda":
-                torch.cuda.empty_cache()
-
-            # 每个batch写入后刷新
-            emb_arr.flush()
-            mask_arr.flush()
-
-    del emb_arr, mask_arr
-
-    with open(names_path, "w", encoding="utf-8") as f:
-        json.dump(names, f, ensure_ascii=False)
-
-    print("\n========== 特征检查 ==========")
-
-    check_emb = np.load(
-        emb_path, mmap_mode="r"
-    )
-
-    check_mask = np.load(
-        mask_path, mmap_mode="r"
-    )
-
-    print("Embedding:", check_emb.shape)
-    print("Embedding dtype:", check_emb.dtype)
-    print("Mask:", check_mask.shape)
-    print("Mask dtype:", check_mask.dtype)
-    print("样本数量:", len(names))
-
-    print("保存完成:")
-    print(emb_path)
-    print(mask_path)
-    print(names_path)
+    print(f"\n  ✅ Saved: {len(esm_outputs)} entries → {save_path}")
 
 
 if __name__ == "__main__":
     main()
+
+
+#pkl输出类似于{
+#     "PH-KRD-001": {
+#         "emb": tensor([[0.12, -0.05, ...], ...]), # 400x1280 的矩阵
+#         "mask": tensor([1, 1, 1, ..., 0, 0])      # 400 维的向量
+#     },
+#     "PH-KRD-002": {
+#         "emb": tensor([...]),
+#         "mask": tensor([...])
+#     },
+#     ...
+# }
