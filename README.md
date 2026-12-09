@@ -1,327 +1,558 @@
 
 # -*- coding: utf-8 -*-
 """
-Activity regression prediction
-- ESM2 + MolFormer pretrained embeddings
-- Dual concentration branches
-- Same architecture and normalization as training
-- Output: Activity_pred
+Activity 三分类训练
+- ESM2: emb.npy + mask.npy + names.json
+- MolFormer: PKL
+- 双浓度分支：酶浓度(nM) + 底物浓度(mM)
+- 按底物互斥划分：train.txt / val.txt / test.txt
+- Class 0: Activity < 0.03
+- Class 1: 0.03 <= Activity < 0.15
+- Class 2: 0.15 <= Activity <= 10
 """
 
-import os
-import pickle
+import os, json, pickle, random
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 
-
-# ============================================================
-# 1. 路径配置：修改这里
-# ============================================================
-
-BASE_DIR = "/data/caoying/softwares/酶R2/enzyme_交接20260609/微调/KRD/13K"
-
-ESM_PKL = os.path.join(BASE_DIR, "ESM_144KRD2.pkl")
-MOL_PKL = os.path.join(BASE_DIR, "SM96_std.pkl")
-
-# 必须指向训练时生成的模型目录
-MODEL_DIR = os.path.join(
-    BASE_DIR,
-    "重新训练",
-    "model_16_64",
-    "model_Activity_regression_v2_640"
+from sklearn.metrics import (
+    accuracy_score, balanced_accuracy_score, f1_score,
+    precision_score, recall_score, roc_auc_score,
+    average_precision_score, confusion_matrix,
+    classification_report
 )
 
-MODEL_PATH = os.path.join(MODEL_DIR, "best_model.pth")
-NORM_PATH = os.path.join(MODEL_DIR, "concentration_normalization.pkl")
+# ============================================================
+# 1. 路径和参数：运行前检查
+# ============================================================
 
-# 待预测数据
-PREDICT_CSV = "/data/caoying/softwares/酶R2/enzyme_交接20260609/new_data_test/predict_data.csv"
+BASE_DIR = "/data/caoying/softwares/酶R2/enzyme_交接20260609/微调/KRD/31k"
 
-# 预测结果
-OUTPUT_CSV = os.path.join(
-    MODEL_DIR,
-    "prediction_results.csv"
+CSV_PATH = os.path.join(
+    BASE_DIR, "split_data_按底物划分",
+    "KRD_SC互斥_计算分子量_std.csv"
 )
 
+ESM_DIR = os.path.join(BASE_DIR, "ESM_31k_memmap")
+MOL_PKL = os.path.join(BASE_DIR, "SM_31krd.pkl")
 
-# ============================================================
-# 2. 数据列配置
-# ============================================================
+SPLIT_DIR = os.path.join(BASE_DIR, "split_data_按底物划分")
+TRAIN_TXT = os.path.join(SPLIT_DIR, "train.txt")
+VAL_TXT = os.path.join(SPLIT_DIR, "val.txt")
+TEST_TXT = os.path.join(SPLIT_DIR, "test.txt")
 
+OUT_DIR = os.path.join(BASE_DIR, "Activity_3class_按底物互斥_双浓度")
+os.makedirs(OUT_DIR, exist_ok=True)
+
+# CSV列名
+ID_COL = "idx"
 ENZYME_COL = "Name"
 SMILES_COL = "SM"
+LABEL_COL = "Activity"
 
-# 如果设为 None，自动从常见列名中识别
-SM_COL = None
-ENZ_COL = None
+ENZ_COL = "Enzyme Loading(nM)"
+SM_COL = "SM Loading(mM)"
 
+# 浓度单位
+ENZ_UNIT = "nM"
+SM_UNIT = "mM"
+
+# 随机种子和训练参数
+SEED = 123
 BATCH_SIZE = 64
-NUM_WORKERS = 0
+NUM_WORKERS = 4
+EPOCHS = 200
+LR = 1e-6
+WEIGHT_DECAY = 1e-3
+DROPOUT = 0.30
+PATIENCE = 25
+MIN_DELTA = 1e-4
+GRAD_CLIP = 1.0
 
-DROPOUT = 0.20
-DEVICE = torch.device(
-    "cuda" if torch.cuda.is_available() else "cpu"
-)
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# 类别权重自动计算；如果想固定权重，可将 AUTO_CLASS_WEIGHT=False
+AUTO_CLASS_WEIGHT = True
+FIXED_CLASS_WEIGHTS = [1.0, 1.5, 2.0]
+
+# ============================================================
+# 2. 随机种子
+# ============================================================
+
+def seed_everything(seed=123):
+    random.seed(seed)
+    np.random.seed(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
+seed_everything(SEED)
 
 
 # ============================================================
-# 3. 读取 PKL
+# 3. Activity 转三分类标签
 # ============================================================
 
-def load_pkl(path):
+def activity_to_class(x):
+    x = float(x)
+
+    if not np.isfinite(x) or x < 0:
+        raise ValueError(f"Activity存在负值或非法值: {x}")
+
+    if x > 10:
+        raise ValueError(
+            f"发现Activity大于10的样本: {x}。"
+            "当前定义Class 2范围为[0.15,10]，请先处理这些样本。"
+        )
+
+    if x < 0.03:
+        return 0
+    elif x < 0.15:
+        return 1
+    else:
+        return 2
+
+
+# ============================================================
+# 4. 浓度单位转换
+# ============================================================
+
+UNIT_TO_MOLAR = {
+    "M": 1.0,
+    "mM": 1e-3,
+    "uM": 1e-6,
+    "μM": 1e-6,
+    "nM": 1e-9,
+    "pM": 1e-12
+}
+
+
+def concentration_to_log_molar(values, unit, name):
+    if unit not in UNIT_TO_MOLAR:
+        raise ValueError(f"{name}浓度单位不支持: {unit}")
+
+    values = np.asarray(values, dtype=np.float64)
+
+    if not np.isfinite(values).all():
+        raise ValueError(f"{name}浓度存在NaN或Inf")
+
+    if (values <= 0).any():
+        raise ValueError(f"{name}浓度必须大于0，请检查数据")
+
+    molar = values * UNIT_TO_MOLAR[unit]
+    return np.log10(molar)
+
+
+# ============================================================
+# 5. 读取划分文件
+# ============================================================
+
+def read_ids(path):
     if not os.path.isfile(path):
-        raise FileNotFoundError(f"文件不存在：{path}")
+        raise FileNotFoundError(f"划分文件不存在: {path}")
 
-    with open(path, "rb") as f:
+    ids = set()
+
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            x = line.strip().split(",")[0].strip()
+            if x and x.lower() not in {"idx", "id"}:
+                ids.add(x)
+
+    return ids
+
+
+# ============================================================
+# 6. 数据读取和底物互斥检查
+# ============================================================
+
+def load_data():
+    df = pd.read_csv(CSV_PATH)
+
+    required = [
+        ID_COL, ENZYME_COL, SMILES_COL,
+        LABEL_COL, ENZ_COL, SM_COL
+    ]
+
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError(f"CSV缺少列: {missing}")
+
+    df = df.dropna(subset=required).copy()
+
+    for c in [ID_COL, ENZYME_COL, SMILES_COL]:
+        df[c] = df[c].astype(str).str.strip()
+
+    for c in [LABEL_COL, ENZ_COL, SM_COL]:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+
+    df = df.dropna(subset=[LABEL_COL, ENZ_COL, SM_COL]).copy()
+
+    if df[ID_COL].duplicated().any():
+        raise ValueError("CSV的idx存在重复，请检查数据。")
+
+    # 标签转换
+    df["class"] = df[LABEL_COL].apply(activity_to_class).astype(int)
+
+    # 浓度转换为log10(M)
+    df["enz_logM"] = concentration_to_log_molar(
+        df[ENZ_COL], ENZ_UNIT, "酶"
+    )
+    df["sm_logM"] = concentration_to_log_molar(
+        df[SM_COL], SM_UNIT, "底物"
+    )
+
+    df = df.reset_index(drop=True)
+
+    train_ids = read_ids(TRAIN_TXT)
+    val_ids = read_ids(VAL_TXT)
+    test_ids = read_ids(TEST_TXT)
+
+    # 检查idx交集
+    if train_ids & val_ids:
+        raise ValueError("Train和Val的idx存在交集")
+    if train_ids & test_ids:
+        raise ValueError("Train和Test的idx存在交集")
+    if val_ids & test_ids:
+        raise ValueError("Val和Test的idx存在交集")
+
+    idx_map = dict(zip(df[ID_COL], df.index))
+
+    def select(ids, name):
+        unknown = ids - set(idx_map)
+
+        if unknown:
+            raise ValueError(
+                f"{name}存在无法匹配CSV的idx，例如: {list(unknown)[:5]}"
+            )
+
+        out = df.iloc[
+            [idx_map[x] for x in ids]
+        ].copy().reset_index(drop=True)
+
+        if len(out) == 0:
+            raise ValueError(f"{name}数据集为空")
+
+        return out
+
+    train_df = select(train_ids, "Train")
+    val_df = select(val_ids, "Val")
+    test_df = select(test_ids, "Test")
+
+    # 使用RDKit规范化SMILES，检查真正的底物结构是否交叉
+    try:
+        from rdkit import Chem
+
+        def substrate_key(s):
+            mol = Chem.MolFromSmiles(str(s).strip())
+            if mol is None:
+                raise ValueError(f"无效SMILES: {s}")
+            return Chem.MolToSmiles(
+                mol, canonical=True, isomericSmiles=True
+            )
+
+    except ImportError:
+        print("警告：未安装RDKit，使用原始SMILES检查底物交集。")
+
+        def substrate_key(s):
+            return str(s).strip()
+
+    tr_sm = set(train_df[SMILES_COL].map(substrate_key))
+    va_sm = set(val_df[SMILES_COL].map(substrate_key))
+    te_sm = set(test_df[SMILES_COL].map(substrate_key))
+
+    if tr_sm & va_sm:
+        raise ValueError("训练集和验证集存在相同底物！")
+    if tr_sm & te_sm:
+        raise ValueError("训练集和测试集存在相同底物！")
+    if va_sm & te_sm:
+        raise ValueError("验证集和测试集存在相同底物！")
+
+    print("\n========== 底物互斥检查通过 ==========")
+    print(f"Train底物数: {len(tr_sm)}")
+    print(f"Val底物数: {len(va_sm)}")
+    print(f"Test底物数: {len(te_sm)}")
+
+    # 酶允许跨集合
+    print("重复酶数量:")
+    print("Train-Val:", len(set(train_df[ENZYME_COL]) & set(val_df[ENZYME_COL])))
+    print("Train-Test:", len(set(train_df[ENZYME_COL]) & set(test_df[ENZYME_COL])))
+    print("Val-Test:", len(set(val_df[ENZYME_COL]) & set(test_df[ENZYME_COL])))
+
+    total = len(train_df) + len(val_df) + len(test_df)
+
+    print("\n========== 数据集划分 ==========")
+    for name, part in [
+        ("Train", train_df),
+        ("Val", val_df),
+        ("Test", test_df)
+    ]:
+        print(f"\n{name}: {len(part)}条")
+        print(f"样本占比: {len(part) / total:.2%}")
+        print(f"酶数量: {part[ENZYME_COL].nunique()}")
+        print(f"底物数量: {part[SMILES_COL].nunique()}")
+        print(
+            "类别数量:",
+            part["class"].value_counts()
+            .reindex([0, 1, 2], fill_value=0).to_dict()
+        )
+        print(
+            "类别比例:",
+            (part["class"].value_counts(normalize=True)
+             .reindex([0, 1, 2], fill_value=0) * 100).round(2).to_dict()
+        )
+
+    print("\n注意：按底物分组时，样本比例可能略偏离精确8:1:1。")
+
+    return train_df, val_df, test_df
+
+
+# ============================================================
+# 7. 仅使用训练集计算浓度标准化参数
+# ============================================================
+
+def get_conc_stats(train_df):
+    enz_mean = float(train_df["enz_logM"].mean())
+    enz_std = float(train_df["enz_logM"].std())
+
+    sm_mean = float(train_df["sm_logM"].mean())
+    sm_std = float(train_df["sm_logM"].std())
+
+    enz_std = enz_std if np.isfinite(enz_std) and enz_std > 1e-8 else 1.0
+    sm_std = sm_std if np.isfinite(sm_std) and sm_std > 1e-8 else 1.0
+
+    stats = {
+        "enz_mean": enz_mean,
+        "enz_std": enz_std,
+        "sm_mean": sm_mean,
+        "sm_std": sm_std,
+        "enz_unit": ENZ_UNIT,
+        "sm_unit": SM_UNIT
+    }
+
+    with open(
+        os.path.join(OUT_DIR, "concentration_stats.json"),
+        "w", encoding="utf-8"
+    ) as f:
+        json.dump(stats, f, indent=2, ensure_ascii=False)
+
+    print("\n浓度标准化参数（仅训练集）:")
+    print(f"Enzyme log10(M): {enz_mean:.6f} ± {enz_std:.6f}")
+    print(f"Substrate log10(M): {sm_mean:.6f} ± {sm_std:.6f}")
+
+    return stats
+
+
+# ============================================================
+# 8. ESM2 memmap读取
+# ============================================================
+
+def load_esm():
+    emb_path = os.path.join(ESM_DIR, "emb.npy")
+    mask_path = os.path.join(ESM_DIR, "mask.npy")
+    names_path = os.path.join(ESM_DIR, "names.json")
+
+    for p in [emb_path, mask_path, names_path]:
+        if not os.path.isfile(p):
+            raise FileNotFoundError(f"ESM文件不存在: {p}")
+
+    emb = np.load(emb_path, mmap_mode="r")
+    mask = np.load(mask_path, mmap_mode="r")
+
+    with open(names_path, "r", encoding="utf-8") as f:
+        names = json.load(f)
+
+    if emb.ndim != 3 or emb.shape[1:] != (400, 1280):
+        raise ValueError(f"ESM emb形状错误: {emb.shape}")
+
+    if mask.shape != emb.shape[:2] or len(names) != len(emb):
+        raise ValueError("ESM emb、mask、names数量或形状不匹配")
+
+    name_map = {}
+
+    for i, name in enumerate(names):
+        key = str(name).strip()
+        if key in name_map:
+            raise ValueError(f"ESM names.json存在重复酶名称: {key}")
+        name_map[key] = i
+
+    print("\nESM2特征:", emb.shape)
+    print("ESM2 mask:", mask.shape)
+
+    return emb, mask, name_map
+
+
+# ============================================================
+# 9. MolFormer读取
+# ============================================================
+
+def load_mol():
+    if not os.path.isfile(MOL_PKL):
+        raise FileNotFoundError(MOL_PKL)
+
+    with open(MOL_PKL, "rb") as f:
         data = pickle.load(f)
 
     if not isinstance(data, dict):
-        raise TypeError(f"PKL 格式不是 dict：{path}")
+        raise TypeError("MolFormer PKL必须是以SMILES为键的dict")
 
-    print(f"读取完成：{path}，条目数={len(data)}")
-    return data
+    def extract(v):
+        if isinstance(v, dict):
+            for k in ["emb", "embedding", "features"]:
+                if k in v:
+                    v = v[k]
+                    break
+            else:
+                raise ValueError(
+                    "MolFormer特征字典中没有emb/embedding/features"
+                )
 
+        arr = np.asarray(v, dtype=np.float32).reshape(-1)
 
-def get_esm_item(esm_dict, name):
-    key = str(name)
+        if not np.isfinite(arr).all():
+            raise ValueError("MolFormer特征包含NaN或Inf")
 
-    if key not in esm_dict:
-        raise KeyError(f"ESM 特征缺失：Name={key}")
+        return arr
 
-    item = esm_dict[key]
-
-    if isinstance(item, dict):
-        emb = item.get(
-            "emb",
-            item.get("embedding", item.get("features"))
-        )
-        mask = item.get("mask", None)
-
-    elif isinstance(item, (tuple, list)) and len(item) >= 2:
-        emb, mask = item[0], item[1]
-
-    else:
-        emb, mask = item, None
-
-    emb = torch.as_tensor(emb, dtype=torch.float32)
-
-    if emb.ndim != 2:
-        raise ValueError(
-            f"ESM embedding 必须是 [L,D]，实际：{tuple(emb.shape)}"
-        )
-
-    if mask is None:
-        mask = torch.ones(emb.shape[0], dtype=torch.long)
-    else:
-        mask = torch.as_tensor(mask).long().reshape(-1)
-
-    L = min(emb.shape[0], mask.shape[0])
-
-    return emb[:L], mask[:L]
-
-
-def get_mol_item(mol_dict, smiles):
-    key = str(smiles)
-
-    if key not in mol_dict:
-        raise KeyError(f"MolFormer 特征缺失：SM={key}")
-
-    item = mol_dict[key]
-
-    if isinstance(item, dict):
-        item = item.get(
-            "emb",
-            item.get("embedding", item.get("features"))
-        )
-
-    feat = torch.as_tensor(
-        item, dtype=torch.float32
-    ).reshape(-1)
-
-    return feat
-
-
-# ============================================================
-# 4. 浓度列识别与处理
-# ============================================================
-
-def find_column(df, explicit, candidates, description):
-    if explicit is not None:
-        if explicit not in df.columns:
-            raise KeyError(
-                f"{description} 列不存在：{explicit}"
-            )
-        return explicit
-
-    for col in candidates:
-        if col in df.columns:
-            return col
-
-    raise KeyError(
-        f"无法识别{description}列。\n"
-        f"尝试列名：{candidates}\n"
-        f"实际列名：{list(df.columns)}"
-    )
-
-
-def concentration_to_molar(values, unit):
-    values = pd.to_numeric(
-        values, errors="coerce"
-    ).fillna(0.0).astype(float)
-
-    factors = {
-        "M": 1.0,
-        "mM": 1e-3,
-        "uM": 1e-6,
-        "μM": 1e-6,
-        "nM": 1e-9
+    mol_map = {
+        str(k).strip(): extract(v)
+        for k, v in data.items()
     }
 
-    if unit not in factors:
-        raise ValueError(f"不支持的浓度单位：{unit}")
+    dims = {len(v) for v in mol_map.values()}
 
-    return values.clip(lower=0.0) * factors[unit]
+    if len(dims) != 1:
+        raise ValueError(f"MolFormer特征维度不一致: {dims}")
 
+    mol_dim = dims.pop()
 
-def prepare_concentrations(df, norm):
-    sm_col = norm["SM_COL"]
-    enz_col = norm["ENZ_COL"]
+    print(f"MolFormer特征: {len(mol_map)}条，维度={mol_dim}")
 
-    sm_unit = norm["SM_UNIT"]
-    enz_unit = norm["ENZ_UNIT"]
-
-    for col in [sm_col, enz_col]:
-        if col not in df.columns:
-            raise KeyError(
-                f"预测 CSV 缺少浓度列：{col}\n"
-                f"当前列名：{list(df.columns)}"
-            )
-
-    # 与训练代码保持完全一致
-    sm_m = concentration_to_molar(
-        df[sm_col], sm_unit
-    )
-
-    enz_m = concentration_to_molar(
-        df[enz_col], enz_unit
-    )
-
-    sm_log = np.log10(
-        sm_m.clip(lower=1e-15)
-    )
-
-    enz_log = np.log10(
-        enz_m.clip(lower=1e-15)
-    )
-
-    # 必须使用训练集保存的均值和标准差
-    sm_norm = (
-        sm_log - norm["SM_LOG10_M_MEAN"]
-    ) / norm["SM_LOG10_M_STD"]
-
-    enz_norm = (
-        enz_log - norm["ENZ_LOG10_M_MEAN"]
-    ) / norm["ENZ_LOG10_M_STD"]
-
-    return (
-        sm_norm.to_numpy(dtype=np.float32),
-        enz_norm.to_numpy(dtype=np.float32)
-    )
+    return mol_map, mol_dim
 
 
 # ============================================================
-# 5. Dataset 和动态长度 Padding
+# 10. Dataset
 # ============================================================
 
-class PredictDataset(Dataset):
+class ActivityDataset(Dataset):
     def __init__(
-        self,
-        df,
-        esm_dict,
-        mol_dict,
-        sm_norm,
-        enz_norm
+        self, df, esm, esm_mask, name_map,
+        mol_map, stats
     ):
         self.df = df.reset_index(drop=True)
-        self.esm_dict = esm_dict
-        self.mol_dict = mol_dict
-        self.sm_norm = sm_norm
-        self.enz_norm = enz_norm
+        self.esm = esm
+        self.esm_mask = esm_mask
+        self.name_map = name_map
+        self.stats = stats
 
-        self.names = self.df[ENZYME_COL].astype(str).tolist()
-        self.smiles = self.df[SMILES_COL].astype(str).tolist()
+        missing_esm = set(self.df[ENZYME_COL]) - set(name_map)
+        missing_mol = set(self.df[SMILES_COL]) - set(mol_map)
+
+        if missing_esm:
+            raise ValueError(f"ESM缺少酶特征: {list(missing_esm)[:5]}")
+
+        if missing_mol:
+            raise ValueError(f"MolFormer缺少底物特征: {list(missing_mol)[:5]}")
+
+        self.esm_ids = self.df[ENZYME_COL].map(name_map).to_numpy()
+        self.mol_features = [
+            mol_map[s] for s in self.df[SMILES_COL]
+        ]
+
+        self.enz = self.df["enz_logM"].to_numpy(np.float32)
+        self.sm = self.df["sm_logM"].to_numpy(np.float32)
+        self.labels = self.df["class"].to_numpy(np.int64)
 
     def __len__(self):
         return len(self.df)
 
-    def __getitem__(self, i):
-        emb, mask = get_esm_item(
-            self.esm_dict, self.names[i]
+    def __getitem__(self, idx):
+        eid = self.esm_ids[idx]
+
+        esm = np.array(
+            self.esm[eid], dtype=np.float32, copy=True
+        )
+        mask = np.array(
+            self.esm_mask[eid], dtype=np.uint8, copy=True
         )
 
-        mol = get_mol_item(
-            self.mol_dict, self.smiles[i]
-        )
+        enz = (
+            self.enz[idx] - self.stats["enz_mean"]
+        ) / self.stats["enz_std"]
+
+        sm = (
+            self.sm[idx] - self.stats["sm_mean"]
+        ) / self.stats["sm_std"]
+
+        mol = self.mol_features[idx]
 
         return (
-            emb,
-            mask,
-            mol,
-            torch.tensor(
-                [self.sm_norm[i]], dtype=torch.float32
-            ),
-            torch.tensor(
-                [self.enz_norm[i]], dtype=torch.float32
-            )
+            torch.from_numpy(esm),
+            torch.from_numpy(mask.astype(bool)),
+            torch.from_numpy(mol.copy()),
+            torch.tensor([sm], dtype=torch.float32),
+            torch.tensor([enz], dtype=torch.float32),
+            torch.tensor(self.labels[idx], dtype=torch.long)
         )
 
 
-def collate_fn(batch):
-    embs, masks, mols, sms, enzs = zip(*batch)
-
-    max_len = max(x.shape[0] for x in embs)
-    esm_dim = embs[0].shape[1]
-
-    padded_embs = torch.zeros(
-        len(batch), max_len, esm_dim,
-        dtype=torch.float32
-    )
-
-    padded_masks = torch.zeros(
-        len(batch), max_len,
-        dtype=torch.bool
-    )
-
-    for i, (emb, mask) in enumerate(zip(embs, masks)):
-        L = min(emb.shape[0], mask.shape[0], max_len)
-        padded_embs[i, :L] = emb[:L]
-        padded_masks[i, :L] = mask[:L].bool()
-
-    return (
-        padded_embs,
-        padded_masks,
-        torch.stack(mols),
-        torch.stack(sms),
-        torch.stack(enzs)
-    )
-
-
 # ============================================================
-# 6. 模型：必须与训练代码一致
+# 11. ESM2和MolFormer交互融合
 # ============================================================
 
-class ActivityRegressor(nn.Module):
-    def __init__(
-        self,
-        esm_dim=1280,
-        mol_dim=768,
-        dropout=0.2
-    ):
+class CrossFusion(nn.Module):
+    def __init__(self, dim=256, dropout=0.30):
         super().__init__()
 
+        self.gate = nn.Sequential(
+            nn.Linear(dim * 2, dim),
+            nn.Sigmoid()
+        )
+
+        self.interaction = nn.Sequential(
+            nn.Linear(dim * 4, 512),
+            nn.LayerNorm(512),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(512, 256),
+            nn.LayerNorm(256),
+            nn.GELU()
+        )
+
+    def forward(self, e, m):
+        gate = self.gate(torch.cat([e, m], dim=-1))
+
+        e1 = e * gate
+        m1 = m * (1.0 - gate)
+
+        x = torch.cat([
+            e1,
+            m1,
+            e1 * m1,
+            torch.abs(e1 - m1)
+        ], dim=-1)
+
+        return self.interaction(x)
+
+
+# ============================================================
+# 12. 双浓度三分类模型
+# ============================================================
+
+class ActivityClassifierDualConc(nn.Module):
+    def __init__(self, esm_dim=1280, mol_dim=768, dropout=0.30):
+        super().__init__()
+
+        # ESM2
         self.esm_proj = nn.Sequential(
             nn.Linear(esm_dim, 512),
             nn.LayerNorm(512),
@@ -332,6 +563,7 @@ class ActivityRegressor(nn.Module):
             nn.GELU()
         )
 
+        # MolFormer
         self.mol_proj = nn.Sequential(
             nn.Linear(mol_dim, 512),
             nn.LayerNorm(512),
@@ -342,335 +574,560 @@ class ActivityRegressor(nn.Module):
             nn.GELU()
         )
 
-        self.sm_proj = nn.Sequential(
-            nn.Linear(1, 64),
-            nn.GELU(),
-            nn.Linear(64, 64),
-            nn.GELU()
-        )
+        # ESM2-MolFormer交互融合
+        self.cross_fusion = CrossFusion(256, dropout)
 
+        # 酶浓度独立分支
         self.enz_proj = nn.Sequential(
-            nn.Linear(1, 64),
+            nn.Linear(1, 16),
+            nn.LayerNorm(16),
             nn.GELU(),
-            nn.Linear(64, 64),
+            nn.Linear(16, 32),
+            nn.LayerNorm(32),
             nn.GELU()
         )
 
-        self.fusion = nn.Sequential(
-            nn.Linear(1152, 256),
-            nn.LayerNorm(256),
+        # 底物浓度独立分支
+        self.sm_proj = nn.Sequential(
+            nn.Linear(1, 16),
+            nn.LayerNorm(16),
+            nn.GELU(),
+            nn.Linear(16, 32),
+            nn.LayerNorm(32),
+            nn.GELU()
+        )
+
+        # 酶浓度与底物浓度交互
+        self.conc_interaction = nn.Sequential(
+            nn.Linear(32 * 3, 64),
+            nn.LayerNorm(64),
             nn.GELU(),
             nn.Dropout(dropout),
-            nn.Linear(256, 128),
-            nn.LayerNorm(128),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(128, 1)
+            nn.Linear(64, 32),
+            nn.LayerNorm(32),
+            nn.GELU()
         )
 
-    def forward(
-        self,
-        esm_emb,
-        esm_mask,
-        mol_feat,
-        sm_conc,
-        enz_conc
-    ):
-        # 与训练代码一致：先逐残基投影，再 Masked Mean Pooling
-        esm_token = self.esm_proj(esm_emb)
+        # 256 + 32 + 32 + 32 = 352
+        self.fc1 = nn.Linear(352, 256)
+        self.norm1 = nn.LayerNorm(256)
 
-        mask = esm_mask.unsqueeze(-1).to(
-            esm_token.dtype
+        self.fc2 = nn.Linear(256, 256)
+        self.norm2 = nn.LayerNorm(256)
+
+        self.fc3 = nn.Linear(256, 128)
+        self.norm3 = nn.LayerNorm(128)
+
+        self.dropout = nn.Dropout(dropout)
+
+        # 三分类输出
+        self.out = nn.Linear(128, 3)
+
+    def forward(self, esm, mask, mol, sm, enz):
+        # ESM2 masked mean pooling
+        mf = mask.unsqueeze(-1).to(esm.dtype)
+
+        pooled = (
+            (esm * mf).sum(dim=1)
+            / mf.sum(dim=1).clamp_min(1.0)
         )
 
-        esm_pool = (
-            (esm_token * mask).sum(dim=1)
-            / mask.sum(dim=1).clamp_min(1.0)
-        )
+        e = self.esm_proj(pooled)
+        m = self.mol_proj(mol)
 
-        mol = self.mol_proj(mol_feat)
-        sm = self.sm_proj(sm_conc)
-        enz = self.enz_proj(enz_conc)
+        # 蛋白质与底物融合
+        bio_feat = self.cross_fusion(e, m)
 
-        interaction_mul = esm_pool * mol
-        interaction_abs = torch.abs(esm_pool - mol)
+        # 两个独立浓度分支
+        enz_feat = self.enz_proj(enz)
+        sm_feat = self.sm_proj(sm)
 
-        fused = torch.cat(
-            [
-                esm_pool,
-                mol,
-                interaction_mul,
-                interaction_abs,
-                sm,
-                enz
-            ],
-            dim=-1
-        )
+        # 浓度交互特征
+        conc_feat = torch.cat([
+            enz_feat,
+            sm_feat,
+            enz_feat * sm_feat
+        ], dim=-1)
 
-        return self.fusion(fused).squeeze(-1)
+        conc_interaction = self.conc_interaction(conc_feat)
+
+        # 四路特征融合
+        x = torch.cat([
+            bio_feat,
+            enz_feat,
+            sm_feat,
+            conc_interaction
+        ], dim=-1)
+
+        x = F.gelu(self.norm1(self.fc1(x)))
+
+        residual = x
+        x = self.dropout(F.gelu(self.norm2(self.fc2(x)))) + residual
+
+        x = self.dropout(F.gelu(self.norm3(self.fc3(x))))
+
+        return self.out(x)
 
 
 # ============================================================
-# 7. 预测
+# 13. 评价指标
 # ============================================================
 
-@torch.no_grad()
-def predict(model, loader):
-    model.eval()
-    predictions = []
+def safe_auc_ap(y_binary, score):
+    if len(np.unique(y_binary)) < 2:
+        return np.nan, np.nan
 
-    for esm, mask, mol, sm, enz in loader:
-        esm = esm.to(DEVICE)
-        mask = mask.to(DEVICE)
-        mol = mol.to(DEVICE)
-        sm = sm.to(DEVICE)
-        enz = enz.to(DEVICE)
+    auc = roc_auc_score(y_binary, score)
+    ap = average_precision_score(y_binary, score)
 
-        pred_log = model(
-            esm, mask, mol, sm, enz
+    return float(auc), float(ap)
+
+
+def calculate_metrics(y, probs):
+    pred = probs.argmax(axis=1)
+
+    result = {
+        "accuracy": accuracy_score(y, pred),
+        "balanced_accuracy": balanced_accuracy_score(y, pred),
+        "macro_f1": f1_score(
+            y, pred, average="macro", zero_division=0
+        ),
+        "weighted_f1": f1_score(
+            y, pred, average="weighted", zero_division=0
+        ),
+        "macro_precision": precision_score(
+            y, pred, average="macro", zero_division=0
+        ),
+        "macro_recall": recall_score(
+            y, pred, average="macro", zero_division=0
+        )
+    }
+
+    for c in range(3):
+        result[f"class{c}_precision"] = precision_score(
+            y, pred, labels=[c], average="macro", zero_division=0
+        )
+        result[f"class{c}_recall"] = recall_score(
+            y, pred, labels=[c], average="macro", zero_division=0
+        )
+        result[f"class{c}_f1"] = f1_score(
+            y, pred, labels=[c], average="macro", zero_division=0
         )
 
-        # 训练目标为 log1p(Activity)，还原到原始 Activity
-        pred_activity = torch.expm1(pred_log).clamp(min=0.0)
-
-        predictions.extend(
-            pred_activity.cpu().numpy().tolist()
+        auc, ap = safe_auc_ap(
+            (y == c).astype(int),
+            probs[:, c]
         )
 
-    return np.asarray(predictions, dtype=np.float64)
+        result[f"class{c}_auc"] = auc
+        result[f"class{c}_ap"] = ap
+
+    # 中高活性Class 2作为主要筛选目标
+    result["high_activity_auc"] = result["class2_auc"]
+    result["high_activity_ap"] = result["class2_ap"]
+
+    return result
 
 
 # ============================================================
-# 8. 主程序
+# 14. 训练和验证
 # ============================================================
 
-def main():
-    print("=" * 60)
-    print("Activity 双浓度分支模型预测")
-    print("=" * 60)
-
-    print("Device:", DEVICE)
-
-    # 检查文件
-    required_files = [
-        PREDICT_CSV,
-        ESM_PKL,
-        MOL_PKL,
-        MODEL_PATH,
-        NORM_PATH
+def move_batch(batch):
+    return [
+        x.to(DEVICE, non_blocking=True)
+        for x in batch
     ]
 
-    for path in required_files:
-        if not os.path.isfile(path):
-            raise FileNotFoundError(
-                f"文件不存在：{path}"
-            )
 
-    # 读取数据
-    df = pd.read_csv(PREDICT_CSV)
-    df.columns = df.columns.astype(str).str.strip()
+def train_one_epoch(model, loader, criterion, optimizer):
+    model.train()
 
-    required_cols = [ENZYME_COL, SMILES_COL]
+    total_loss = 0.0
+    total_n = 0
 
-    for col in required_cols:
-        if col not in df.columns:
-            raise KeyError(
-                f"预测数据缺少列：{col}\n"
-                f"当前列名：{df.columns.tolist()}"
-            )
+    for batch in loader:
+        esm, mask, mol, sm, enz, y = move_batch(batch)
 
-    df[ENZYME_COL] = df[ENZYME_COL].astype(str)
-    df[SMILES_COL] = df[SMILES_COL].astype(str)
+        optimizer.zero_grad(set_to_none=True)
 
-    print(f"待预测样本数：{len(df)}")
+        logits = model(esm, mask, mol, sm, enz)
+        loss = criterion(logits, y)
 
-    # 读取特征
-    print("\n加载 ESM 特征...")
-    esm_dict = load_pkl(ESM_PKL)
+        loss.backward()
 
-    print("加载 MolFormer 特征...")
-    mol_dict = load_pkl(MOL_PKL)
+        torch.nn.utils.clip_grad_norm_(
+            model.parameters(), GRAD_CLIP
+        )
 
-    # 读取训练集浓度标准化参数
-    with open(NORM_PATH, "rb") as f:
-        norm = pickle.load(f)
+        optimizer.step()
 
-    print("\n训练时浓度标准化参数：")
-    print(norm)
+        total_loss += loss.item() * len(y)
+        total_n += len(y)
 
-    # 检查浓度列
-    sm_col = find_column(
-        df,
-        SM_COL,
-        [
-            norm["SM_COL"],
-            "SM loading (mM)",
-            "SM Loading (mM)",
-            "Substrate loading (mM)",
-            "Substrate Loading (mM)",
-            "SM Loading(mM)",
-            "底物浓度(mM)",
-            "底物浓度",
-            "SM loading (nM)",
-            "SM Loading (nM)"
+    return total_loss / max(total_n, 1)
+
+
+@torch.no_grad()
+def evaluate(model, loader, criterion=None):
+    model.eval()
+
+    total_loss = 0.0
+    total_n = 0
+
+    ys, ps = [], []
+
+    for batch in loader:
+        esm, mask, mol, sm, enz, y = move_batch(batch)
+
+        logits = model(esm, mask, mol, sm, enz)
+
+        if criterion is not None:
+            loss = criterion(logits, y)
+            total_loss += loss.item() * len(y)
+
+        total_n += len(y)
+
+        ys.append(y.cpu().numpy())
+        ps.append(
+            torch.softmax(logits, dim=1).cpu().numpy()
+        )
+
+    y = np.concatenate(ys)
+    probs = np.concatenate(ps)
+
+    result = calculate_metrics(y, probs)
+
+    result["loss"] = (
+        total_loss / max(total_n, 1)
+        if criterion is not None else np.nan
+    )
+
+    return result, y, probs
+
+
+# ============================================================
+# 15. 保存测试结果
+# ============================================================
+
+def save_test_results(df, y, probs):
+    pred = probs.argmax(axis=1)
+
+    out = df.copy()
+
+    out["True_Class"] = y
+    out["Pred_Class"] = pred
+
+    for i in range(3):
+        out[f"Prob_Class_{i}"] = probs[:, i]
+
+    out["High_Activity_Probability"] = probs[:, 2]
+
+    pred_path = os.path.join(
+        OUT_DIR, "test_predictions.csv"
+    )
+    out.to_csv(pred_path, index=False, encoding="utf-8-sig")
+
+    # 混淆矩阵
+    cm = confusion_matrix(y, pred, labels=[0, 1, 2])
+
+    pd.DataFrame(
+        cm,
+        index=["True_0", "True_1", "True_2"],
+        columns=["Pred_0", "Pred_1", "Pred_2"]
+    ).to_csv(
+        os.path.join(OUT_DIR, "test_confusion_matrix.csv"),
+        encoding="utf-8-sig"
+    )
+
+    print("\n========== TEST REPORT ==========")
+
+    print(classification_report(
+        y,
+        pred,
+        labels=[0, 1, 2],
+        target_names=[
+            "Class0_无酶活",
+            "Class1_低酶活",
+            "Class2_中高酶活"
         ],
-        "底物浓度"
-    )
+        zero_division=0
+    ))
 
-    enz_col = find_column(
-        df,
-        ENZ_COL,
-        [
-            norm["ENZ_COL"],
-            "Enzyme Loading(nM)",
-            "Enzyme Loading (nM)",
-            "Enzyme loading (nM)",
-            "Enzyme concentration (nM)",
-            "酶浓度(nM)",
-            "酶浓度",
-            "Enzyme Loading (mM)",
-            "Enzyme loading (mM)",
-            "Enzyme Loading(mM)"
-        ],
-        "酶浓度"
-    )
+    print("Confusion Matrix:\n", cm)
 
-    # 确保使用训练时的浓度列
-    if sm_col != norm["SM_COL"]:
-        raise ValueError(
-            f"训练使用的底物浓度列为 {norm['SM_COL']}，"
-            f"当前识别为 {sm_col}，请检查输入数据。"
-        )
+    test_metrics = calculate_metrics(y, probs)
 
-    if enz_col != norm["ENZ_COL"]:
-        raise ValueError(
-            f"训练使用的酶浓度列为 {norm['ENZ_COL']}，"
-            f"当前识别为 {enz_col}，请检查输入数据。"
-        )
+    print("\nFinal Test Metrics:")
+    print(test_metrics)
 
-    print(f"\n底物浓度列：{sm_col} ({norm['SM_UNIT']})")
-    print(f"酶浓度列：{enz_col} ({norm['ENZ_UNIT']})")
+    # Class 2 Top100
+    top_n = min(100, len(y))
+    top_idx = np.argsort(-probs[:, 2])[:top_n]
 
-    # 浓度标准化
-    sm_norm, enz_norm = prepare_concentrations(
-        df, norm
-    )
+    top = out.iloc[top_idx].copy()
 
-    # 检查特征覆盖
-    missing_esm = sorted(
-        set(df[ENZYME_COL]) - set(esm_dict.keys())
-    )
-
-    missing_mol = sorted(
-        set(df[SMILES_COL]) - set(mol_dict.keys())
-    )
-
-    if missing_esm:
-        raise KeyError(
-            f"有 {len(missing_esm)} 个酶缺少 ESM 特征，"
-            f"示例：{missing_esm[:5]}"
-        )
-
-    if missing_mol:
-        raise KeyError(
-            f"有 {len(missing_mol)} 个底物缺少 MolFormer 特征，"
-            f"示例：{missing_mol[:5]}"
-        )
-
-    print("\nESM / MolFormer 特征覆盖检查通过。")
-
-    # 自动读取特征维度
-    esm_example, _ = get_esm_item(
-        esm_dict, df.iloc[0][ENZYME_COL]
-    )
-
-    mol_example = get_mol_item(
-        mol_dict, df.iloc[0][SMILES_COL]
-    )
-
-    esm_dim = int(esm_example.shape[-1])
-    mol_dim = int(mol_example.numel())
-
-    print(f"ESM 特征维度：{esm_dim}")
-    print(f"MolFormer 特征维度：{mol_dim}")
-
-    # Dataset
-    dataset = PredictDataset(
-        df,
-        esm_dict,
-        mol_dict,
-        sm_norm,
-        enz_norm
-    )
-
-    loader = DataLoader(
-        dataset,
-        batch_size=BATCH_SIZE,
-        shuffle=False,
-        num_workers=NUM_WORKERS,
-        collate_fn=collate_fn,
-        pin_memory=(DEVICE.type == "cuda")
-    )
-
-    # 初始化模型
-    model = ActivityRegressor(
-        esm_dim=esm_dim,
-        mol_dim=mol_dim,
-        dropout=DROPOUT
-    ).to(DEVICE)
-
-    # 加载训练权重
-    checkpoint = torch.load(
-        MODEL_PATH,
-        map_location=DEVICE
-    )
-
-    if "model_state_dict" not in checkpoint:
-        raise KeyError(
-            "best_model.pth 中没有 model_state_dict，"
-            "请确认使用的是对应训练脚本保存的模型。"
-        )
-
-    model.load_state_dict(
-        checkpoint["model_state_dict"],
-        strict=True
-    )
-
-    print(
-        f"\n成功加载模型：{MODEL_PATH}"
-    )
-
-    if "epoch" in checkpoint:
-        print(f"最佳训练 Epoch：{checkpoint['epoch']}")
-
-    # 预测
-    print("\n开始预测...")
-    pred = predict(model, loader)
-
-    # 保存结果
-    result_df = df.copy()
-    result_df["Activity_pred"] = pred
-    result_df["Activity_pred_log1p"] = np.log1p(pred)
-
-    result_df.to_csv(
-        OUTPUT_CSV,
+    top.to_csv(
+        os.path.join(OUT_DIR, "test_top100_class2.csv"),
         index=False,
         encoding="utf-8-sig"
     )
 
-    print("\n预测完成！")
-    print(f"预测样本数：{len(result_df)}")
-    print(f"预测结果保存至：{OUTPUT_CSV}")
+    hit = int((y[top_idx] == 2).sum())
+    total_high = int((y == 2).sum())
 
-    print("\n预测结果统计：")
-    print(result_df["Activity_pred"].describe())
+    print(f"\nTop{top_n} Class2命中数: {hit}/{top_n}")
+    print(f"Top{top_n} Precision: {hit / max(top_n, 1):.4f}")
+    print(f"Top{top_n} Recall: {hit / max(total_high, 1):.4f}")
 
-    print("\n预测结果前10条：")
-    print(
-        result_df[
-            [ENZYME_COL, SMILES_COL, "Activity_pred"]
-        ].head(10)
+    test_metrics["top100_hit"] = hit
+    test_metrics["top100_precision"] = hit / max(top_n, 1)
+    test_metrics["top100_recall"] = hit / max(total_high, 1)
+
+    with open(
+        os.path.join(OUT_DIR, "test_metrics.json"),
+        "w", encoding="utf-8"
+    ) as f:
+        json.dump(
+            {k: float(v) for k, v in test_metrics.items()},
+            f, indent=2, ensure_ascii=False
+        )
+
+    return test_metrics
+
+
+# ============================================================
+# 16. 主程序
+# ============================================================
+
+def main():
+    print("Device:", DEVICE)
+    print("Task: Activity Three-Class Classification")
+    print("Architecture: ESM2 + MolFormer + Dual Concentration")
+
+    train_df, val_df, test_df = load_data()
+
+    # ESM2和MolFormer
+    esm, esm_mask, name_map = load_esm()
+    mol_map, mol_dim = load_mol()
+
+    # 浓度统计只使用训练集
+    stats = get_conc_stats(train_df)
+
+    # Dataset
+    train_set = ActivityDataset(
+        train_df, esm, esm_mask, name_map, mol_map, stats
     )
+    val_set = ActivityDataset(
+        val_df, esm, esm_mask, name_map, mol_map, stats
+    )
+    test_set = ActivityDataset(
+        test_df, esm, esm_mask, name_map, mol_map, stats
+    )
+
+    train_loader = DataLoader(
+        train_set,
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+        num_workers=NUM_WORKERS,
+        pin_memory=True,
+        drop_last=False
+    )
+
+    val_loader = DataLoader(
+        val_set,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        num_workers=NUM_WORKERS,
+        pin_memory=True
+    )
+
+    test_loader = DataLoader(
+        test_set,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        num_workers=NUM_WORKERS,
+        pin_memory=True
+    )
+
+    # 模型
+    model = ActivityClassifierDualConc(
+        esm_dim=1280,
+        mol_dim=mol_dim,
+        dropout=DROPOUT
+    ).to(DEVICE)
+
+    # 类别权重：只根据训练集计算
+    counts = train_df["class"].value_counts().reindex(
+        [0, 1, 2], fill_value=0
+    ).to_numpy()
+
+    if (counts == 0).any():
+        raise ValueError(
+            f"训练集中存在缺失类别，类别数量: {counts}"
+        )
+
+    if AUTO_CLASS_WEIGHT:
+        weights = np.sqrt(
+            len(train_df) / (3.0 * counts)
+        )
+        weights = weights / weights.mean()
+        weights = np.clip(weights, 0.5, 3.0)
+    else:
+        weights = np.asarray(
+            FIXED_CLASS_WEIGHTS, dtype=np.float32
+        )
+
+    print("\n训练集类别数量:", counts)
+    print("类别权重:", weights)
+
+    criterion = nn.CrossEntropyLoss(
+        weight=torch.tensor(
+            weights, dtype=torch.float32, device=DEVICE
+        ),
+        label_smoothing=0.03
+    )
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=LR,
+        weight_decay=WEIGHT_DECAY
+    )
+
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        mode="max",
+        factor=0.5,
+        patience=7,
+        min_lr=1e-7
+    )
+
+    best_score = -1.0
+    best_epoch = 0
+    wait = 0
+
+    best_path = os.path.join(
+        OUT_DIR, "best_model_3class_dual_conc.pth"
+    )
+
+    history = []
+
+    # 训练
+    for epoch in range(1, EPOCHS + 1):
+        train_loss = train_one_epoch(
+            model, train_loader, criterion, optimizer
+        )
+
+        train_metrics, _, _ = evaluate(
+            model, train_loader, criterion
+        )
+
+        val_metrics, _, _ = evaluate(
+            model, val_loader, criterion
+        )
+
+        scheduler.step(val_metrics["macro_f1"])
+
+        lr_now = optimizer.param_groups[0]["lr"]
+
+        row = {
+            "epoch": epoch,
+            "train_loss": train_loss,
+            "lr": lr_now
+        }
+
+        row.update({
+            f"train_{k}": v
+            for k, v in train_metrics.items()
+        })
+
+        row.update({
+            f"val_{k}": v
+            for k, v in val_metrics.items()
+        })
+
+        history.append(row)
+
+        print(
+            f"Epoch {epoch:03d}/{EPOCHS} "
+            f"| TrainLoss={train_loss:.4f} "
+            f"| ValLoss={val_metrics['loss']:.4f} "
+            f"| TrainMacroF1={train_metrics['macro_f1']:.4f} "
+            f"| ValMacroF1={val_metrics['macro_f1']:.4f} "
+            f"| BalAcc={val_metrics['balanced_accuracy']:.4f} "
+            f"| C2_F1={val_metrics['class2_f1']:.4f} "
+            f"| C2_AP={val_metrics['class2_ap']:.4f} "
+            f"| C2_Recall={val_metrics['class2_recall']:.4f} "
+            f"| LR={lr_now:.2e}"
+        )
+
+        # 以验证集Macro-F1作为初始模型选择标准
+        score = val_metrics["macro_f1"]
+
+        if score > best_score + MIN_DELTA:
+            best_score = score
+            best_epoch = epoch
+            wait = 0
+
+            torch.save({
+                "model": model.state_dict(),
+                "epoch": epoch,
+                "best_val_macro_f1": best_score,
+                "mol_dim": mol_dim,
+                "conc_stats": stats,
+                "class_weights": weights.tolist(),
+                "enz_unit": ENZ_UNIT,
+                "sm_unit": SM_UNIT,
+                "class_boundaries": {
+                    "class0": "<0.03",
+                    "class1": "[0.03,0.15)",
+                    "class2": "[0.15,10]"
+                }
+            }, best_path)
+
+            print("  >>> 保存最佳模型")
+
+        else:
+            wait += 1
+
+        if wait >= PATIENCE:
+            print(
+                f"\nEarly Stopping: epoch={epoch}, "
+                f"best_epoch={best_epoch}"
+            )
+            break
+
+    # 保存训练历史
+    pd.DataFrame(history).to_csv(
+        os.path.join(OUT_DIR, "training_history.csv"),
+        index=False,
+        encoding="utf-8-sig"
+    )
+
+    print("\n最佳Epoch:", best_epoch)
+    print("最佳验证集Macro-F1:", best_score)
+
+    # 加载最佳模型
+    if not os.path.isfile(best_path):
+        raise RuntimeError("没有生成最佳模型文件")
+
+    ckpt = torch.load(
+        best_path, map_location=DEVICE
+    )
+
+    model.load_state_dict(ckpt["model"])
+
+    # 最终测试
+    test_metrics, y_test, probs = evaluate(
+        model, test_loader, criterion
+    )
+
+    print("\n========== FINAL TEST METRICS ==========")
+    print(test_metrics)
+
+    save_test_results(test_df, y_test, probs)
+
+    print("\n模型和结果保存位置:", OUT_DIR)
 
 
 if __name__ == "__main__":
