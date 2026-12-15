@@ -13,7 +13,7 @@ from matplotlib.patches import Rectangle
 EXCEL_PATH = r"D:\溶解度测试\ATA KRD 溶解度模型评估汇总_6个模型综合打分(1).xlsx"
 SHEET_NAME = "1200条序列预测"
 
-PROT_COL = "FGNNSol可溶性打分"
+PROT_COL = "RP3Net可溶得分"
 SCORE_COL_CANDIDATES = ["5ml Score2", "5ml Score"]
 
 MERGE_10_TO_9 = True
@@ -41,7 +41,14 @@ FIGSIZE = (18, 9)
 
 plt.rcParams["font.sans-serif"] = ["SimHei"]
 plt.rcParams["axes.unicode_minus"] = False
-
+# 全局字体
+plt.rcParams.update({
+    "font.size": 13,
+    "axes.titlesize": 17,
+    "axes.labelsize": 16,
+    "xtick.labelsize": 12,
+    "ytick.labelsize": 12,
+})
 # ==================================================
 # 3. 读取数据
 # ==================================================
@@ -309,6 +316,22 @@ ax.plot(
 # ==================================================
 
 # X分界线标注
+# ax.text(
+#     x_boundary + 0.15,
+#     -0.35,
+#     "X = 2\n实验可溶分界",
+#     ha="left",
+#     va="bottom",
+#     fontsize=11,
+#     color="#666666",
+#     bbox=dict(
+#         facecolor="white",
+#         edgecolor="none",
+#         alpha=0.85,
+#         pad=2
+#     ),
+#     clip_on=False
+# )
 ax.text(
     x_boundary + 0.12,
     0.25,
@@ -328,7 +351,7 @@ ax.text(
 ax.text(
     0.15,
     y_boundary - 0.12,
-    "Y = 0.5",
+    "Y = 0.5\n预测可溶分界",
     fontsize=9,
     color="#666666",
     ha="left",
@@ -354,7 +377,7 @@ ax.set_xticks(
 ax.set_xticklabels(
     [str(x) for x in score_order]
     + ["Y区间总数", "可溶占比\n(X>2)"],
-    fontsize=10
+    fontsize=15
 )
 
 ax.set_yticks(
@@ -371,12 +394,12 @@ ax.set_xlabel(
     "X：5ml Score（实验溶解度评分）",
     fontsize=14,
     fontweight="bold",
-    labelpad=12
+    labelpad=15
 )
 
 # Y轴标题
 ax.set_ylabel(
-    "Y：FGNNSol可溶性预测分数",
+    "Y：RP3Net可溶性预测分数",
     fontsize=14,
     fontweight="bold",
     labelpad=12
@@ -400,7 +423,7 @@ ax.axvline(
 # ==================================================
 
 ax.set_title(
-    "FGNNSol预测分数与5ml实验Score联合分布",
+    "RP3Net预测分数与5ml实验Score联合分布",
     fontsize=17,
     fontweight="bold",
     pad=20
@@ -442,7 +465,7 @@ cbar = fig.colorbar(
 
 cbar.set_label(
     "样本数量",
-    fontsize=9
+    fontsize=12
 )
 
 cbar.ax.tick_params(
@@ -455,7 +478,7 @@ cbar.ax.tick_params(
 # ==================================================
 
 plt.savefig(
-    "FGNNSol_5ml_Score_联合分布热图.png",
+    "RP3Net_5ml_Score_联合分布热图.png",
     dpi=600,
     bbox_inches="tight"
 )
