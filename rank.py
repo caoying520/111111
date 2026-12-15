@@ -18,29 +18,22 @@ SCORE_COL_CANDIDATES = ["5ml Score2", "5ml Score"]
 
 MERGE_10_TO_9 = True
 
-# FGNNSol分数区间
 BINS = np.arange(0, 1.01, 0.1)
 
 BIN_LABELS = [
-    "0–0.1",
-    "0.1–0.2",
-    "0.2–0.3",
-    "0.3–0.4",
-    "0.4–0.5",
-    "0.5–0.6",
-    "0.6–0.7",
-    "0.7–0.8",
-    "0.8–0.9",
+    "0–0.1", "0.1–0.2", "0.2–0.3",
+    "0.3–0.4", "0.4–0.5", "0.5–0.6",
+    "0.6–0.7", "0.7–0.8", "0.8–0.9",
     "0.9–1.0"
 ]
 
-# 实验Score分界
-SCORE_THRESHOLD = 3
+# 实验可溶分界：X > 2
+SCORE_THRESHOLD = 2
 
 # FGNNSol预测分界
 PROT_THRESHOLD = 0.5
 
-FIGSIZE = (17, 9)
+FIGSIZE = (18, 9)
 
 # ==================================================
 # 2. 中文显示
@@ -50,7 +43,7 @@ plt.rcParams["font.sans-serif"] = ["SimHei"]
 plt.rcParams["axes.unicode_minus"] = False
 
 # ==================================================
-# 3. 读取Excel
+# 3. 读取数据
 # ==================================================
 
 df = pd.read_excel(
@@ -67,33 +60,29 @@ SCORE_COL = next(
 
 if SCORE_COL is None:
     raise KeyError(
-        f"没有找到5ml Score列！\n"
-        f"当前列名：{df.columns.tolist()}"
+        f"没有找到5ml Score列：{df.columns.tolist()}"
     )
 
 if PROT_COL not in df.columns:
     raise KeyError(f"没有找到{PROT_COL}")
 
 df[PROT_COL] = pd.to_numeric(
-    df[PROT_COL],
-    errors="coerce"
+    df[PROT_COL], errors="coerce"
 )
 
 df[SCORE_COL] = pd.to_numeric(
-    df[SCORE_COL],
-    errors="coerce"
+    df[SCORE_COL], errors="coerce"
 )
 
 df = df.dropna(
     subset=[PROT_COL, SCORE_COL]
 ).copy()
 
-# Score 10合并到9
 if MERGE_10_TO_9:
     df.loc[df[SCORE_COL] == 10, SCORE_COL] = 9
 
 # ==================================================
-# 4. 划分FGNNSol为10个区间
+# 4. FGNNSol分箱
 # ==================================================
 
 df["区间"] = pd.cut(
@@ -109,7 +98,7 @@ df_plot = df.dropna(
 ).copy()
 
 # ==================================================
-# 5. 统计原始Score联合分布
+# 5. 原始联合分布
 # ==================================================
 
 score_order = sorted(
@@ -128,97 +117,49 @@ heatmap_data = heatmap_data.reindex(
 )
 
 # ==================================================
-# 6. 统计综合信息
+# 6. 新增两列统计
 # ==================================================
 
-# 每个FGNNSol区间的总数量
+# 每个Y区间的总数量
 row_total = heatmap_data.sum(axis=1)
 
-# 实验可溶：Score >= 3
-high_count = (
-    df_plot[df_plot[SCORE_COL] >= SCORE_THRESHOLD]
-    .groupby("区间", observed=False)
-    .size()
-    .reindex(BIN_LABELS, fill_value=0)
-)
-
-# 实验不可溶：Score < 3
-low_count = (
-    df_plot[df_plot[SCORE_COL] < SCORE_THRESHOLD]
+# X > 2：实验可溶
+soluble_count = (
+    df_plot[df_plot[SCORE_COL] > SCORE_THRESHOLD]
     .groupby("区间", observed=False)
     .size()
     .reindex(BIN_LABELS, fill_value=0)
 )
 
 # 可溶占比
-high_percent = (
-    high_count / row_total.replace(0, np.nan) * 100
-)
-
-# 不可溶占比
-low_percent = (
-    low_count / row_total.replace(0, np.nan) * 100
+soluble_percent = (
+    soluble_count /
+    row_total.replace(0, np.nan) * 100
 )
 
 # ==================================================
-# 7. 数据倒序：高分在上，低分在下
+# 7. 数据倒序：高Y分数在上，低Y分数在下
 # ==================================================
 
 heatmap_data = heatmap_data.iloc[::-1]
-
 row_total = row_total.iloc[::-1]
-high_percent = high_percent.iloc[::-1]
-low_percent = low_percent.iloc[::-1]
+soluble_percent = soluble_percent.iloc[::-1]
 
 score_array = heatmap_data.values.astype(float)
 
 total_array = row_total.values.astype(float)
-high_array = high_percent.values.astype(float)
-low_array = low_percent.values.astype(float)
+soluble_array = soluble_percent.values.astype(float)
 
 n_rows = len(BIN_LABELS)
 n_score = len(score_order)
-n_cols = n_score + 1
+n_cols = n_score + 2
 
 # ==================================================
-# 8. 合并新增三列为一列
+# 8. 创建热图
 # ==================================================
 
-combined_text = []
+fig, ax = plt.subplots(figsize=FIGSIZE)
 
-for i in range(n_rows):
-
-    total = total_array[i]
-    high = high_array[i]
-    low = low_array[i]
-
-    if total > 0:
-
-        text_value = (
-            f"{int(total)}\n"
-            f"({high:.1f}% / {low:.1f}%)"
-        )
-
-    else:
-
-        text_value = "0\n(— / —)"
-
-    combined_text.append(text_value)
-
-x_labels = (
-    [str(x) for x in score_order]
-    + ["总数量\n(可溶/不可溶)"]
-)
-
-# ==================================================
-# 9. 创建热图
-# ==================================================
-
-fig, ax = plt.subplots(
-    figsize=FIGSIZE
-)
-
-# 原始Score热图颜色
 score_cmap = plt.get_cmap("YlOrRd")
 
 score_norm = mcolors.Normalize(
@@ -227,17 +168,14 @@ score_norm = mcolors.Normalize(
 )
 
 # ==================================================
-# 10. 逐个方格绘制
+# 9. 绘制所有方格
 # ==================================================
 
 for i in range(n_rows):
 
     for j in range(n_cols):
 
-        # ------------------------------------------
-        # 原始Score联合分布
-        # ------------------------------------------
-
+        # 原始Score热图
         if j < n_score:
 
             value = score_array[i, j]
@@ -246,7 +184,7 @@ for i in range(n_rows):
                 score_norm(value)
             )
 
-            text_value = f"{int(value)}"
+            text_value = str(int(value))
 
             rgba = mcolors.to_rgba(color)
 
@@ -262,25 +200,38 @@ for i in range(n_rows):
 
             edge_color = "white"
 
-            font_size = 10
+            fontsize = 10
 
-        # ------------------------------------------
-        # 右侧综合统计列：纯白色
-        # ------------------------------------------
-
-        else:
+        # Y区间总数
+        elif j == n_score:
 
             color = "white"
 
-            text_value = combined_text[i]
+            text_value = str(int(total_array[i]))
 
             text_color = "black"
 
             edge_color = "#BDBDBD"
 
-            font_size = 9
+            fontsize = 10
 
-        # 绘制方格
+        # X > 2可溶占比
+        else:
+
+            color = "white"
+
+            text_value = (
+                f"{soluble_array[i]:.1f}%"
+                if np.isfinite(soluble_array[i])
+                else "—"
+            )
+
+            text_color = "black"
+
+            edge_color = "#BDBDBD"
+
+            fontsize = 10
+
         rect = Rectangle(
             (j, i),
             1,
@@ -292,65 +243,105 @@ for i in range(n_rows):
 
         ax.add_patch(rect)
 
-        # 添加文字
         ax.text(
             j + 0.5,
             i + 0.5,
             text_value,
             ha="center",
             va="center",
-            fontsize=font_size,
-            color=text_color,
-            linespacing=1.5
+            fontsize=fontsize,
+            color=text_color
         )
 
 # ==================================================
-# 11. 四象限参考线
+# 10. 参考虚线
 # ==================================================
 
-# 横坐标分界：
-# Score < 3 在左侧
-# Score >= 3 在右侧
-
+# X轴：X > 2为实验可溶
 x_boundary = sum(
-    score < SCORE_THRESHOLD
+    score <= SCORE_THRESHOLD
     for score in score_order
 )
 
-# 纵坐标分界：
-# FGNNSol >= 0.5 在上方
-# FGNNSol < 0.5 在下方
-#
-# 当前使用right=True的区间划分，
-# 0.5恰好归入0.4–0.5区间。
-# 因此分界线放在该区间与0.5–0.6之间。
-
+# Y轴：FGNNSol = 0.5
+# right=True时，0.5归入0.4–0.5区间
 y_boundary = 5
 
-# 竖直虚线
-ax.plot(
-    [x_boundary, x_boundary],
-    [0, n_rows],
-    color="black",
+# 竖直浅灰虚线
+ax.axvline(
+    x=x_boundary,
+    color="#888888",
     linestyle="--",
-    linewidth=2,
-    alpha=0.9,
-    zorder=10
+    linewidth=1.0,
+    alpha=0.65,
+    zorder=8
 )
 
-# 水平虚线：只穿过原始Score热图
-ax.plot(
-    [0, n_score],
-    [y_boundary, y_boundary],
-    color="black",
+# 水平浅灰虚线
+ax.axhline(
+    y=y_boundary,
+    xmin=0,
+    xmax=n_score / n_cols,
+    color="#888888",
     linestyle="--",
-    linewidth=2,
-    alpha=0.9,
-    zorder=10
+    linewidth=1.0,
+    alpha=0.65,
+    zorder=8
 )
 
 # ==================================================
-# 12. 坐标轴设置
+# 11. 左下到右上的斜虚线
+# ==================================================
+
+# 仅作为视觉趋势参考，不代表统计拟合线
+ax.plot(
+    [0, n_score],
+    [n_rows, 0],
+    color="#333333",
+    linestyle="--",
+    linewidth=1.8,
+    alpha=0.85,
+    zorder=9
+)
+
+# ==================================================
+# 12. 分界线文字标注
+# ==================================================
+
+# X分界线标注
+ax.text(
+    x_boundary + 0.12,
+    0.25,
+    "X = 2\n实验可溶分界",
+    fontsize=9,
+    color="#666666",
+    ha="left",
+    va="top",
+    bbox=dict(
+        facecolor="white",
+        edgecolor="none",
+        alpha=0.8
+    )
+)
+
+# Y分界线标注
+ax.text(
+    0.15,
+    y_boundary - 0.12,
+    "Y = 0.5",
+    fontsize=9,
+    color="#666666",
+    ha="left",
+    va="bottom",
+    bbox=dict(
+        facecolor="white",
+        edgecolor="none",
+        alpha=0.8
+    )
+)
+
+# ==================================================
+# 13. 坐标轴
 # ==================================================
 
 ax.set_xlim(0, n_cols)
@@ -361,9 +352,9 @@ ax.set_xticks(
 )
 
 ax.set_xticklabels(
-    x_labels,
-    fontsize=10,
-    rotation=0
+    [str(x) for x in score_order]
+    + ["Y区间总数", "可溶占比\n(X>2)"],
+    fontsize=10
 )
 
 ax.set_yticks(
@@ -372,20 +363,23 @@ ax.set_yticks(
 
 ax.set_yticklabels(
     BIN_LABELS[::-1],
-    fontsize=11,
-    rotation=0
+    fontsize=11
 )
 
+# X轴标题
 ax.set_xlabel(
-    "5ml Score 及统计指标",
+    "X：5ml Score（实验溶解度评分）",
     fontsize=14,
-    fontweight="bold"
+    fontweight="bold",
+    labelpad=12
 )
 
+# Y轴标题
 ax.set_ylabel(
-    "FGNNSol可溶性打分区间",
-    fontsize=13,
-    fontweight="bold"
+    "Y：FGNNSol可溶性预测分数",
+    fontsize=14,
+    fontweight="bold",
+    labelpad=12
 )
 
 ax.tick_params(
@@ -394,37 +388,37 @@ ax.tick_params(
     pad=7
 )
 
-# 原始热图和统计列之间的分隔线
+# 原始热图与新增统计列分隔
 ax.axvline(
     n_score,
     color="black",
-    linewidth=2
+    linewidth=1.5
 )
 
 # ==================================================
-# 13. 标题
+# 14. 标题
 # ==================================================
 
 ax.set_title(
-    "5ml Score 与 FGNNSol可溶性打分联合分布",
+    "FGNNSol预测分数与5ml实验Score联合分布",
     fontsize=17,
     fontweight="bold",
     pad=20
 )
 
 # ==================================================
-# 14. 布局：右侧预留色阶条位置
+# 15. 布局
 # ==================================================
 
 fig.subplots_adjust(
-    left=0.10,
+    left=0.12,
     right=0.91,
     bottom=0.12,
     top=0.90
 )
 
 # ==================================================
-# 15. 最右侧添加小型样本数量色阶条
+# 16. 最右侧小型色阶条
 # ==================================================
 
 sm = cm.ScalarMappable(
@@ -434,8 +428,6 @@ sm = cm.ScalarMappable(
 
 sm.set_array([])
 
-# 色阶条位置：[左, 下, 宽, 高]
-# 放在热图和统计列的后面
 cax = fig.add_axes([
     0.935,
     0.32,
@@ -445,14 +437,12 @@ cax = fig.add_axes([
 
 cbar = fig.colorbar(
     sm,
-    cax=cax,
-    orientation="vertical"
+    cax=cax
 )
 
 cbar.set_label(
     "样本数量",
-    fontsize=9,
-    labelpad=6
+    fontsize=9
 )
 
 cbar.ax.tick_params(
@@ -461,11 +451,11 @@ cbar.ax.tick_params(
 )
 
 # ==================================================
-# 16. 保存图片
+# 17. 保存
 # ==================================================
 
 plt.savefig(
-    "FGNNSol_5ml_Score_综合四象限热图.png",
+    "FGNNSol_5ml_Score_联合分布热图.png",
     dpi=600,
     bbox_inches="tight"
 )
@@ -473,22 +463,20 @@ plt.savefig(
 plt.show()
 
 # ==================================================
-# 17. 输出统计结果
+# 18. 输出统计信息
 # ==================================================
 
-print("\n========== 热图统计信息 ==========")
+print("\n========== 统计结果 ==========")
 
-print("原始有效数据量：", len(df_plot))
+print("有效样本数：", len(df_plot))
 
-print("参与热图的Score类别：", score_order)
-
-print("\n各区间总数量：")
+print("\n各Y区间总数：")
 print(row_total)
 
-print("\n各区间可溶占比（Score >= 3）：")
-print(high_percent.round(2))
+print("\n各Y区间可溶数量（X>2）：")
+print(soluble_count.iloc[::-1])
 
-print("\n各区间不可溶占比（Score < 3）：")
-print(low_percent.round(2))
+print("\n各Y区间可溶占比（X>2）：")
+print(soluble_percent.round(2))
 
 print("\n热图绘制完成！")
