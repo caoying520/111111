@@ -269,22 +269,26 @@ for i in range(n_rows):
 
         ax.add_patch(rect)
 
-        # 添加数字
-        if j >= n_score + 1 and np.isfinite(value):
-            # 百分比区域
-            rgba = color
-            brightness = (
-                0.299 * rgba[0]
-                + 0.587 * rgba[1]
-                + 0.114 * rgba[2]
-            )
-            text_color = "black" if brightness > 0.6 else "white"
-        elif j == n_score:
-            brightness = np.mean(color[:3])
-            text_color = "black" if brightness > 0.6 else "white"
-        else:
-            brightness = np.mean(color[:3])
-            text_color = "black" if brightness > 0.6 else "white"
+       # 添加数字：统一转换为RGBA，避免字符串颜色报错
+        rgba = mcolors.to_rgba(color)
+
+        brightness = (
+            0.299 * rgba[0]
+            + 0.587 * rgba[1]
+            + 0.114 * rgba[2]
+        )
+
+        text_color = "black" if brightness > 0.6 else "white"
+
+        ax.text(
+            j + 0.5,
+            i + 0.5,
+            text_value,
+            ha="center",
+            va="center",
+            fontsize=10,
+            color=text_color
+        )
 
         ax.text(
             j + 0.5,
@@ -379,8 +383,54 @@ ax.set_title(
 # ==================================================
 # 14. 保存
 # ==================================================
+# ==================================================
+# 添加原始Score热图的小型色阶条
+# ==================================================
+# ==================================================
+# 左侧添加小型样本数量色阶条
+# ==================================================
 
-plt.tight_layout()
+sm = cm.ScalarMappable(
+    norm=score_norm,
+    cmap=score_cmap
+)
+sm.set_array([])
+
+# 手动设置色阶条位置：[左, 下, 宽, 高]
+cax = fig.add_axes([
+    0.035,  # 左侧位置
+    0.30,   # 垂直位置
+    0.012,  # 宽度
+    0.40    # 高度
+])
+
+cbar = fig.colorbar(
+    sm,
+    cax=cax,
+    orientation="vertical"
+)
+
+cbar.set_label(
+    "样本数量",
+    fontsize=9,
+    labelpad=5
+)
+
+cbar.ax.tick_params(
+    labelsize=8,
+    length=2
+)
+
+cbar.set_label(
+    "原始Score格子样本数",
+    fontsize=9
+)
+
+cbar.ax.tick_params(
+    labelsize=8,
+    length=2
+)
+plt.tight_layout(rect=[0.07, 0, 1, 1])
 
 plt.savefig(
     "FGNNSol_5ml_Score_综合热图.png",
